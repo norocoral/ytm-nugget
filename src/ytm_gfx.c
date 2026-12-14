@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <math.h>
 
 #define STB_TRUETYPE_IMPLEMENTATION
@@ -24,6 +25,22 @@
 static uint32_t fb[UI_W * UI_H];
 static char g_data_dir[256] = "/mnt/sdcard/.ytm";
 static int g_cx0 = 0, g_cy0 = 0, g_cx1 = UI_W, g_cy1 = UI_H;
+
+static bool     g_marquee_active = false;
+static bool     g_marquee_overflowed = false;
+static uint64_t g_marquee_reset_ms = 0;
+
+static uint64_t ytm_gfx_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+void gfx_marquee_begin_frame(void) { g_marquee_overflowed = false; g_marquee_active = false; }
+void gfx_marquee_reset(void)       { g_marquee_reset_ms = ytm_gfx_now_ms(); }
+void gfx_set_marquee_active(bool a){ g_marquee_active = a; }
+bool gfx_marquee_needs_redraw(void){ return g_marquee_overflowed; }
 
 void gfx_set_clip(int x0, int y0, int x1, int y1)
 {
@@ -532,6 +549,7 @@ static const struct glyph_ent *get_glyph(uint32_t cp, float size_px, enum ytm_fo
 int gfx_text_width(const char *utf8, float size_px, enum ytm_font_weight w)
 {
     if (!utf8) return 0;
+    size_px *= y1_a11y_font_scale();
     int x = 0;
     const char *p = utf8;
     while (*p) {
@@ -546,6 +564,10 @@ void gfx_draw_text(int x, int y, const char *utf8, float size_px,
                    enum ytm_font_weight w, uint32_t color)
 {
     if (!utf8 || !*utf8) return;
+    size_px *= y1_a11y_font_scale();
+    int hc = y1_a11y_high_contrast_mode();
+    if (hc == Y1_HC_AMBER) color = 0xFFFFB000U;
+    else if (hc != Y1_HC_OFF && (color == YTM_TEXT_DIM || color == YTM_TEXT_MUTED)) color = YTM_WHITE;
     int baseline = y + (int)roundf(size_px * 0.82f);
     int pen = x;
     const char *p = utf8;
@@ -573,8 +595,46 @@ void gfx_draw_text_ellipsize(int x, int y, int max_w, const char *utf8, float si
                              enum ytm_font_weight w, uint32_t color)
 {
     if (!utf8 || !*utf8 || max_w <= 0) return;
-    if (gfx_text_width(utf8, size_px, w) <= max_w) {
+    if (y1_a11y_high_contrast() && (color == YTM_TEXT_DIM || color == YTM_TEXT_MUTED))
+        color = YTM_WHITE;
+    int full_w = gfx_text_width(utf8, size_px, w);
+    if (full_w <= max_w) {
         gfx_draw_text(x, y, utf8, size_px, w, color);
+        if (g_marquee_active && y1_a11y_button_shapes())
+            gfx_fill_rect(x, y + (int)size_px + 2, full_w, 2, color);
+        return;
+    }
+    if (g_marquee_active) {
+        g_marquee_overflowed = true;
+        int overflow = full_w - max_w + 4;
+        uint64_t elapsed = ytm_gfx_now_ms() - g_marquee_reset_ms;
+        int scroll_px = 0;
+        if (y1_a11y_reduce_motion()) {
+            scroll_px = ((elapsed / 1800ULL) % 2ULL) ? overflow : 0;
+        } else {
+            int spd = y1_a11y_marquee_speed_px();
+            uint64_t hold_ms = 550ULL;
+            uint64_t pan_ms  = ((uint64_t)overflow * 1000ULL) / (uint64_t)spd;
+            if (pan_ms < 350ULL) pan_ms = 350ULL;
+            uint64_t cycle = hold_ms + pan_ms + hold_ms + pan_ms;
+            uint64_t pos = elapsed % cycle;
+            if (pos <= hold_ms) scroll_px = 0;
+            else if (pos < hold_ms + pan_ms) scroll_px = (int)(((pos - hold_ms) * (uint64_t)overflow) / pan_ms);
+            else if (pos <= hold_ms + pan_ms + hold_ms) scroll_px = overflow;
+            else scroll_px = overflow - (int)(((pos - (hold_ms + pan_ms + hold_ms)) * (uint64_t)overflow) / pan_ms);
+        }
+        int px0 = g_cx0, px1 = g_cx1;
+        int nx0 = x < px0 ? px0 : x;
+        int nx1 = (x + max_w) > px1 ? px1 : (x + max_w);
+        if (nx1 > nx0) {
+            g_cx0 = nx0;
+            g_cx1 = nx1;
+            gfx_draw_text(x - scroll_px, y, utf8, size_px, w, color);
+            if (y1_a11y_button_shapes())
+                gfx_fill_rect(nx0, y + (int)size_px + 2, nx1 - nx0, 2, color);
+        }
+        g_cx0 = px0;
+        g_cx1 = px1;
         return;
     }
     int ew = gfx_text_width("...", size_px, w);

@@ -27,6 +27,10 @@ void gfx_shutdown(void);
 void gfx_present(void);
 void gfx_set_clip(int x0, int y0, int x1, int y1);
 void gfx_reset_clip(void);
+void gfx_marquee_begin_frame(void);
+void gfx_marquee_reset(void);
+void gfx_set_marquee_active(bool active);
+bool gfx_marquee_needs_redraw(void);
 
 void gfx_clear(uint32_t color);
 void gfx_fill_rect(int x, int y, int w, int h, uint32_t color);

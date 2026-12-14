@@ -1260,15 +1260,15 @@ static void ensure_visitor_data(const char *ua)
     ytm_http_resp_free(&resp);
 }
 
-bool ytm_api_get_stream_url(const char *video_id, char *out_url, size_t url_sz,
-                            int *out_duration_sec, bool prefer_high)
+bool ytm_api_get_stream_url_client(const char *video_id, int client_idx,
+                                   char *out_url, size_t url_sz,
+                                   int *out_duration_sec, bool prefer_high)
 {
     if (!video_id || !video_id[0] || !out_url || url_sz == 0) return false;
     out_url[0] = '\0';
 
-    /* VISIONOS 1.02 with full visitorData serves full-length HTTP 206 audio/mp4 (itag 140)
-       past the ~1:00 / 1 MB PO-token cap! Do NOT attach TV OAuth Bearer tokens here because
-       VISIONOS/IOS/ANDROID reject TV OAuth Bearer tokens with HTTP 400. */
+    /* VISIONOS 1.02 + ANDROID_VR 1.60.19 + IOS + ANDROID fallback list.
+       Do NOT attach TV OAuth Bearer tokens here because these clients reject them with HTTP 400. */
     static const struct {
         const char *url;
         const char *ua;
@@ -1285,6 +1285,15 @@ bool ytm_api_get_stream_url(const char *video_id, char *out_url, size_t url_sz,
             "\"deviceMake\":\"Apple\",\"deviceModel\":\"RealityDevice17,1\","
             "\"osName\":\"visionOS\",\"osVersion\":\"26.5.23O471\"",
             true
+        },
+        {
+            "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false",
+            "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+            "28", "1.60.19",
+            "\"clientName\":\"ANDROID_VR\",\"clientVersion\":\"1.60.19\","
+            "\"deviceMake\":\"Oculus\",\"deviceModel\":\"Quest 3\","
+            "\"osName\":\"Android\",\"osVersion\":\"12L\",\"androidSdkVersion\":32",
+            false
         },
         {
             "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
@@ -1308,7 +1317,9 @@ bool ytm_api_get_stream_url(const char *video_id, char *out_url, size_t url_sz,
     const char *hl = g_korean ? "ko" : "en";
     const char *gl = g_korean ? "KR" : "US";
 
-    for (int ci = 0; ci < 3; ci++) {
+    int start_ci = (client_idx >= 0 && client_idx < 4) ? client_idx : 0;
+    int end_ci   = (client_idx >= 0 && client_idx < 4) ? (client_idx + 1) : 4;
+    for (int ci = start_ci; ci < end_ci; ci++) {
         if (clients[ci].use_visitor)
             ensure_visitor_data(clients[ci].ua);
 
@@ -1392,6 +1403,12 @@ bool ytm_api_get_stream_url(const char *video_id, char *out_url, size_t url_sz,
         ytm_json_free(root);
     }
     return false;
+}
+
+bool ytm_api_get_stream_url(const char *video_id, char *out_url, size_t url_sz,
+                            int *out_duration_sec, bool prefer_high)
+{
+    return ytm_api_get_stream_url_client(video_id, -1, out_url, url_sz, out_duration_sec, prefer_high);
 }
 
 bool ytm_api_ensure_thumb(const char *id_key, const char *thumb_url,

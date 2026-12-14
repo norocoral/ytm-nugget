@@ -144,24 +144,30 @@ static bool prepare_track_file(const struct ytm_item *it, char *out_path, size_t
     if (ytm_offline_audio_path(it->video_id, out_path, out_sz))
         return true;
 
-    snprintf(out_path, out_sz, "%s/cache/%s.m4a", g_data_dir, it->video_id);
+    /* Use .full.m4a suffix so any previously truncated .m4a cache files are ignored */
+    snprintf(out_path, out_sz, "%s/cache/%s.full.m4a", g_data_dir, it->video_id);
     if (access(out_path, R_OK) == 0)
         return true;
 
-    char url[3072];
-    int dur = it->duration_sec;
-    if (!ytm_api_get_stream_url(it->video_id, url, sizeof(url), &dur, g_high_quality))
-        return false;
+    /* Try each InnerTube client in order until a COMPLETE (non-truncated) file downloads */
+    for (int ci = 0; ci < 4 && !g_abort_track; ci++) {
+        char url[3072];
+        int dur = it->duration_sec;
+        if (!ytm_api_get_stream_url_client(it->video_id, ci, url, sizeof(url), &dur, g_high_quality))
+            continue;
 
-    if (dur > 0) {
-        pthread_mutex_lock(&g_mtx);
-        g_dur_ms = (uint32_t)dur * 1000U;
-        pthread_mutex_unlock(&g_mtx);
+        if (dur > 0) {
+            pthread_mutex_lock(&g_mtx);
+            g_dur_ms = (uint32_t)dur * 1000U;
+            pthread_mutex_unlock(&g_mtx);
+        }
+
+        char hdr[256];
+        snprintf(hdr, sizeof(hdr), "User-Agent: %s\r\n", ytm_api_last_stream_ua());
+        if (ytm_http_download_ranged(url, hdr, out_path, &g_abort_track, NULL))
+            return true;
     }
-
-    char hdr[256];
-    snprintf(hdr, sizeof(hdr), "User-Agent: %s\r\n", ytm_api_last_stream_ua());
-    return ytm_http_download_ranged(url, hdr, out_path, &g_abort_track, NULL);
+    return false;
 }
 
 static bool decode_and_play_file(const char *path)

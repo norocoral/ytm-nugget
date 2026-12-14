@@ -150,12 +150,16 @@ static bool conn_open(struct conn *c, bool https, const char *host, int port)
 
 typedef bool (*sink_fn)(const uint8_t *data, size_t len, void *ud);
 
-static bool do_http_stream(const char *method, const char *url,
-                           const char *extra_headers,
-                           const char *post_body, size_t post_len,
-                           int *out_status, sink_fn sink, void *ud,
-                           volatile bool *cancel_flag)
+static bool do_http_stream_ex(const char *method, const char *url,
+                              const char *extra_headers,
+                              const char *post_body, size_t post_len,
+                              int *out_status, int64_t *out_content_len,
+                              int64_t *out_range_total,
+                              sink_fn sink, void *ud,
+                              volatile bool *cancel_flag)
 {
+    if (out_content_len) *out_content_len = -1;
+    if (out_range_total) *out_range_total = -1;
     char cur_url[3072];
     snprintf(cur_url, sizeof(cur_url), "%s", url);
 
@@ -240,10 +244,20 @@ static bool do_http_stream(const char *method, const char *url,
             while (*cl_hdr == ' ' || *cl_hdr == '\t') cl_hdr++;
             content_len = strtoll(cl_hdr, NULL, 10);
         }
+        if (out_content_len) *out_content_len = content_len;
+
+        const char *cr_hdr = strcasestr(hbuf, "\r\nContent-Range:");
+        if (cr_hdr && out_range_total) {
+            const char *slash = strchr(cr_hdr + 16, '/');
+            const char *eol = strstr(cr_hdr + 16, "\r\n");
+            if (slash && (!eol || slash < eol) && slash[1] >= '0' && slash[1] <= '9') {
+                *out_range_total = strtoll(slash + 1, NULL, 10);
+            }
+        }
         size_t already = hlen - (size_t)(body_ptr - hbuf);
+        int64_t got = 0;
 
         if (!chunked) {
-            int64_t got = 0;
             if (already > 0) {
                 size_t take = already;
                 if (content_len >= 0 && (int64_t)take > content_len)
@@ -310,9 +324,21 @@ static bool do_http_stream(const char *method, const char *url,
         }
 
         conn_close(&c);
+        if (!chunked && content_len >= 0 && got < content_len)
+            return false;
         return true;
     }
     return false;
+}
+
+static bool do_http_stream(const char *method, const char *url,
+                           const char *extra_headers,
+                           const char *post_body, size_t post_len,
+                           int *out_status, sink_fn sink, void *ud,
+                           volatile bool *cancel_flag)
+{
+    return do_http_stream_ex(method, url, extra_headers, post_body, post_len,
+                             out_status, NULL, NULL, sink, ud, cancel_flag);
 }
 
 struct mem_sink {
@@ -397,6 +423,22 @@ bool ytm_http_download_file(const char *url, const char *extra_headers,
     return true;
 }
 
+static int64_t parse_url_clen(const char *url)
+{
+    if (!url) return -1;
+    const char *p = strstr(url, "clen=");
+    if (!p) return -1;
+    if (p > url && p[-1] != '?' && p[-1] != '&') {
+        p = strstr(url, "&clen=");
+        if (!p) return -1;
+        p += 6;
+    } else {
+        p += 5;
+    }
+    int64_t v = strtoll(p, NULL, 10);
+    return (v > 0) ? v : -1;
+}
+
 bool ytm_http_download_ranged(const char *url, const char *extra_headers,
                               const char *dst_path,
                               volatile bool *cancel_flag,
@@ -407,36 +449,81 @@ bool ytm_http_download_ranged(const char *url, const char *extra_headers,
     FILE *f = fopen(tmp, "wb");
     if (!f) return false;
 
-    const int64_t chunk_sz = 524288; /* 512 KB per Range request (bypasses 403 & throttling) */
+    const int64_t chunk_sz = 524288; /* 512 KB per Range request */
     int64_t offset = 0;
-    bool ok = true;
+    int64_t expected_total = parse_url_clen(url);
+    int retries = 0;
+    bool ok = false;
 
     while (!cancel_flag || !*cancel_flag) {
+        int64_t req_end = offset + chunk_sz - 1;
+        if (expected_total > 0 && req_end >= expected_total)
+            req_end = expected_total - 1;
+        if (expected_total > 0 && offset >= expected_total) {
+            ok = true;
+            break;
+        }
+
         char hdrs[1024];
         snprintf(hdrs, sizeof(hdrs), "%sRange: bytes=%lld-%lld\r\n",
                  extra_headers ? extra_headers : "",
-                 (long long)offset, (long long)(offset + chunk_sz - 1));
+                 (long long)offset, (long long)req_end);
 
         struct file_sink fs = { f, 0 };
         int status = 0;
-        bool r = do_http_stream("GET", url, hdrs, NULL, 0,
-                                &status, file_sink_cb, &fs, cancel_flag);
+        int64_t clen = -1, rtotal = -1;
+        bool r = do_http_stream_ex("GET", url, hdrs, NULL, 0,
+                                   &status, &clen, &rtotal,
+                                   file_sink_cb, &fs, cancel_flag);
+        if (rtotal > 0)
+            expected_total = rtotal;
+
         if (status == 416 && offset > 0) {
-            /* Reached exact end of stream */
+            ok = (expected_total <= 0 || offset >= expected_total);
             break;
         }
-        if (!r || (status != 206 && status != 200) || fs.total <= 0) {
-            if (offset == 0) ok = false;
+
+        /* Advance by whatever bytes were actually written before any error/EOF */
+        if (fs.total > 0) {
+            offset += fs.total;
+            retries = 0;
+        }
+
+        if (expected_total > 0 && offset >= expected_total) {
+            ok = true;
             break;
         }
-        offset += fs.total;
-        if (status == 200 || fs.total < chunk_sz)
+
+        if (!r || (status != 206 && status != 200)) {
+            if (status == 403 || status == 404 || status == 410) {
+                /* Stream URL rejected/expired — abort so caller can try next client */
+                ok = false;
+                break;
+            }
+            if (++retries <= 4 && (!cancel_flag || !*cancel_flag)) {
+                usleep(250000);
+                continue;
+            }
+            ok = false;
             break;
+        }
+
+        if (status == 200) {
+            /* Server ignored Range and sent full body */
+            ok = (expected_total <= 0 || offset >= expected_total);
+            break;
+        }
+
+        if (expected_total <= 0 && fs.total < chunk_sz) {
+            ok = (offset > 0);
+            break;
+        }
     }
 
     fflush(f);
     fclose(f);
-    if (!ok || offset <= 0 || (cancel_flag && *cancel_flag)) {
+    if (!ok || offset <= 0 || (expected_total > 0 && offset < expected_total) ||
+        (cancel_flag && *cancel_flag)) {
         unlink(tmp);
         return false;
     }

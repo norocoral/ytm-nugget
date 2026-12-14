@@ -77,6 +77,9 @@ bool ytm_api_fetch_lyrics(const char *video_id, char *out_lyrics, size_t out_sz)
 /* Stream URL extraction via InnerTube /player */
 bool        ytm_api_get_stream_url(const char *video_id, char *out_url, size_t url_sz,
                                    int *out_duration_sec, bool prefer_high);
+bool        ytm_api_get_stream_url_client(const char *video_id, int client_idx,
+                                          char *out_url, size_t url_sz,
+                                          int *out_duration_sec, bool prefer_high);
 const char *ytm_api_last_stream_ua(void);
 
 /* Thumbnails (cached on SD card) */
