@@ -1,0 +1,9 @@
+# Nugget Y1 Software Manifest
+name=YouTube Music
+name_ko=YouTube Music
+id=ytm
+version=1.0.0
+exec=ytm
+icon=APP_ICN.PNG
+description=YouTube Music client for Y1
+description_ko=Y1용 YouTube Music 클라이언트

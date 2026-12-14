@@ -1,0 +1,22 @@
+# Build & staging artifacts
+build/
+dist/
+*.o
+*.d
+*.a
+*.so
+*.tmp
+
+# Runtime / user data & credentials (never commit!)
+auth.conf
+cookies.txt
+ytm.conf
+cache/
+offline/
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+._*
+*.swp
+*~
